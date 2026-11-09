@@ -47,6 +47,25 @@ export type ConfirmBatchResult = {
   emailResults?: { email: string; type: SignupType; ok: boolean; error?: string }[];
 };
 
+// Access proves who someone is (a verified email); Role says what that
+// email may do once in. "admin" is the original full-access Command
+// Center. "newsletter_writer" can only read/write the newsletter draft —
+// never pending events, signups, or any subscriber email.
+export type Role = "admin" | "newsletter_writer";
+
+export type Member = {
+  email: string;
+  role: Role;
+  name?: string;
+};
+
+export type NewsletterDraft = {
+  subject: string;
+  body: string;
+  updatedAt: string;
+  updatedBy?: string;
+};
+
 export interface Env {
   DB: D1Database;
   ASSETS: Fetcher;

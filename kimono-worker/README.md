@@ -7,7 +7,7 @@ public calendar updates instantly.
 
 | Piece | What it does |
 |---|---|
-| `src/index.ts` | Routes: 2 webhooks, public `/api/events`, admin API, daily steward cron |
+| `src/index.ts` | Routes: 2 webhooks, public `/api/events` + `/api/signup`, role-gated admin API, daily steward cron |
 | `src/db.ts` | The storage layer (replaces `lib/github.ts` — no more events.js string surgery) |
 | `src/steward.ts` | ROUTINE.md as code: daily queue/calendar/intake report, emailed to you |
 | `public/admin/` | The Command Center GUI (same design, no framework) |
@@ -147,6 +147,54 @@ your inbox the next morning for the steward report.
 
 ---
 
+## Adding team members (roles)
+
+Two roles exist:
+
+| Role | Can do | Cannot do |
+|---|---|---|
+| `admin` | Everything — approve/deny events and signups, publish, run the steward, read/write the newsletter draft | — |
+| `newsletter_writer` | Read and write the newsletter draft only | See pending events, signups, or any subscriber email — `/api/pending` refuses them outright |
+
+This is enforced in the Worker itself (`requireRole` in `src/index.ts`), not
+just in the GUI — a `newsletter_writer` who finds `/api/pending` by hand
+still gets a 403. Cloudflare Access and this role check are two separate
+gates: **Access decides who may log in at all; the `members` table decides
+what they can do once they're in.** Both need updating to add someone.
+
+**1. Let them through Access** — in [one.dash.cloudflare.com](https://one.dash.cloudflare.com)
+→ Access → Applications → **Command Center** (App 1 from the table above)
+→ edit its policy → add their email to the Emails list → Save.
+
+**2. Give them a role** — run this once, with their real email and the role
+they should have:
+
+```bash
+npx wrangler d1 execute kimono --remote \
+  --command "INSERT OR REPLACE INTO members (email, role, name) VALUES ('their-email@example.com', 'newsletter_writer', 'Their Name')"
+```
+
+Use `'admin'` instead of `'newsletter_writer'` for a full co-admin (same
+access as you — see the table above before granting it).
+
+They log in the same way you do: `https://admin.floridakimono.com/admin`,
+email or Cloudflare account, whichever login method Access offers. A
+`newsletter_writer` lands straight on the Newsletter screen; `/admin` is
+the only link in their sidebar.
+
+**To remove someone:** delete them from *both* places — Access (App 1's
+Emails list) and the Worker:
+
+```bash
+npx wrangler d1 execute kimono --remote \
+  --command "DELETE FROM members WHERE email = 'their-email@example.com'"
+```
+
+Removing only one leaves the other as a stale, unused grant — not a hole,
+since each gate only opens with both in place, but worth cleaning up.
+
+---
+
 ## Day-to-day
 
 - **Approving things:** `admin.floridakimono.com/admin`, from any device.
@@ -175,10 +223,13 @@ npm run dev                                         # http://localhost:8787/admi
 
 ## Security model (short version)
 
-- `/admin` + `/api/pending` + `/api/confirm-batch` + `/api/steward`:
-  locked by **Cloudflare Access** at the edge; the Worker additionally
-  refuses these routes if Access headers are missing (fail closed).
+- `/admin` + `/api/me` + `/api/pending` + `/api/confirm-batch` + `/api/steward`
+  + `/api/newsletter/draft`: sit behind **Cloudflare Access** at the edge
+  (proves who's calling), then the Worker checks the `members` table
+  (decides what that email may do) — fail closed at both layers. `/api/pending`,
+  `/api/confirm-batch`, and `/api/steward` additionally require the `admin`
+  role; `newsletter_writer` can reach only `/api/me` and `/api/newsletter/draft`.
 - `/api/webhooks/*`: locked by the `?secret=` query param, like before.
-- `/api/events`: public by design, CORS-limited to floridakimono.com.
+- `/api/events` and `/api/signup`: public by design, CORS-limited to floridakimono.com.
 - No `workers.dev` URL (`workers_dev: false`) — the custom domain behind
   Access is the only way in. Don't change that.

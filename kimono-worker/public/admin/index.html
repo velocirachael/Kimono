@@ -116,40 +116,93 @@ textarea.input { min-height: 90px; border-radius: var(--radius-md); resize: vert
 </head>
 <body>
 <div class="shell">
-  <nav class="side">
+  <nav class="side" id="side">
     <div class="brand">Florida Kimono<br>Club — Command</div>
-    <a class="navlink active" href="#">Approvals</a>
-    <a class="navlink disabled" href="#" tabindex="-1"><span class="dot" style="background: var(--pop-pink)"></span>Calendar</a>
-    <a class="navlink disabled" href="#" tabindex="-1"><span class="dot" style="background: var(--pop-yellow)"></span>Organizers &amp; Venues</a>
-    <a class="navlink disabled" href="#" tabindex="-1"><span class="dot" style="background: var(--pop-purple)"></span>Subscribers</a>
-    <a class="navlink disabled" href="#" tabindex="-1"><span class="dot" style="background: var(--pop-teal)"></span>Settings</a>
   </nav>
-  <main class="main" id="main"><p>Loading pending submissions…</p></main>
+  <main class="main" id="main"><p>Loading…</p></main>
 </div>
 
 <script>
 "use strict";
-// Same state machine as the React page: loading → queue ⇄ confirm → done.
-// Typing edits state directly (no re-render, so focus is never lost);
-// approve/deny/screen changes re-render.
+// Same state machine as before (loading → queue ⇄ confirm → done), now
+// gated behind /api/me: the nav and the views it can reach depend on the
+// caller's role, resolved server-side — this page never decides who can
+// see what, it only reflects what the Worker already decided.
+let me = null; // { email, role }
 let screen = "loading";
 let events = [], signups = [], result = null, submitting = false;
+let draft = { subject: "", body: "", updatedAt: "" };
+let draftSaving = false, draftSavedAt = null, draftError = "";
 
 const $main = document.getElementById("main");
+const $side = document.getElementById("side");
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
-fetch("/api/pending")
-  .then((r) => r.json())
-  .then((data) => {
-    if (data.error) throw new Error(data.error);
-    events = data.events.filter((e) => e.status === "pending");
-    signups = data.signups.filter((s) => s.status === "pending");
-    screen = "queue";
-    render();
+const NAV = {
+  admin: [
+    { id: "queue", label: "Approvals", active: true },
+    { id: "newsletter", label: "Newsletter", active: true, dot: "var(--pop-purple)" },
+    { id: null, label: "Calendar", dot: "var(--pop-pink)" },
+    { id: null, label: "Organizers & Venues", dot: "var(--pop-yellow)" },
+    { id: null, label: "Settings", dot: "var(--pop-teal)" },
+  ],
+  newsletter_writer: [
+    { id: "newsletter", label: "Newsletter", active: true, dot: "var(--pop-purple)" },
+  ],
+};
+
+function renderNav() {
+  const items = NAV[me.role] ?? [];
+  $side.innerHTML = `<div class="brand">Florida Kimono<br>Club — Command</div>` +
+    items.map((n) => n.id
+      ? `<a class="navlink ${screenGroup() === n.id ? "active" : ""}" href="#" data-nav="${n.id}">${n.dot ? `<span class="dot" style="background:${n.dot}"></span>` : ""}${n.label}</a>`
+      : `<a class="navlink disabled" href="#" tabindex="-1">${n.dot ? `<span class="dot" style="background:${n.dot}"></span>` : ""}${n.label}</a>`
+    ).join("") +
+    `<div style="margin-top:auto;padding-top:var(--space-4);font-size:12px;color:rgba(244,240,251,0.6)">${esc(me.email)}<br>${me.role === "admin" ? "Admin" : "Newsletter"}</div>`;
+}
+function screenGroup() { return screen === "newsletter" ? "newsletter" : "queue"; }
+
+fetch("/api/me")
+  .then((r) => r.json().then((data) => ({ ok: r.ok, data })))
+  .then(({ ok, data }) => {
+    if (!ok) throw new Error(data.error || "Not authorized.");
+    me = data;
+    screen = me.role === "admin" ? "loading-queue" : "newsletter";
+    if (me.role === "admin") loadQueue();
+    else loadDraft();
   })
   .catch((err) => {
-    $main.innerHTML = "<p>Failed to load: " + esc(err) + "</p>";
+    $main.innerHTML = "<p>Couldn't load your account: " + esc(err.message || err) + "</p>";
   });
+
+function loadQueue() {
+  fetch("/api/pending")
+    .then((r) => r.json())
+    .then((data) => {
+      if (data.error) throw new Error(data.error);
+      events = data.events.filter((e) => e.status === "pending");
+      signups = data.signups.filter((s) => s.status === "pending");
+      screen = "queue";
+      render();
+    })
+    .catch((err) => {
+      $main.innerHTML = "<p>Failed to load: " + esc(err) + "</p>";
+    });
+}
+
+function loadDraft() {
+  fetch("/api/newsletter/draft")
+    .then((r) => r.json())
+    .then((data) => {
+      draft = data;
+      screen = "newsletter";
+      render();
+    })
+    .catch((err) => {
+      $main.innerHTML = "<p>Failed to load: " + esc(err) + "</p>";
+    });
+}
+
 
 const approved = (list) => list.filter((x) => x.status === "approved");
 const denied = (list) => list.filter((x) => x.status === "denied");
@@ -187,6 +240,7 @@ function signupRowHtml(s, i) {
 }
 
 function render() {
+  renderNav();
   const aEv = approved(events), dEv = denied(events), aSu = approved(signups), dSu = denied(signups);
   const head = `<div class="pagehead"><h1>Approvals</h1><p>New event and signup submissions, waiting on a decision.</p></div>`;
 
@@ -248,13 +302,46 @@ function render() {
         <div class="actions"><button class="btn btn-primary" data-act="reload">Back to queue</button></div>
       </section>`;
   }
+
+  if (screen === "newsletter") {
+    $main.innerHTML = `
+      <div class="pagehead"><h1>Newsletter</h1><p>Draft only — an admin reviews and sends from here later. Subscriber addresses never appear on this screen.</p></div>
+      <section class="panel panel-purple">
+        <div class="panelhead"><h2>Draft</h2><span class="sub">${draftSaving ? "Saving…" : draftSavedAt ? "Saved " + draftSavedAt : (draft.updatedAt ? "Last saved " + new Date(draft.updatedAt).toLocaleString() : "Not saved yet")}</span></div>
+        <input class="input" id="nl-subject" placeholder="Subject line" value="${esc(draft.subject)}" aria-label="Subject line">
+        <textarea class="input" id="nl-body" placeholder="Write the newsletter here…" aria-label="Newsletter body" style="min-height: 320px">${esc(draft.body)}</textarea>
+        <div class="actions">
+          <button class="btn btn-primary" data-act="save-draft" ${draftSaving ? "disabled" : ""}>${draftSaving ? "Saving…" : "Save draft"}</button>
+        </div>
+        ${draftError ? `<p style="color:#a33">${esc(draftError)}</p>` : ""}
+      </section>
+      <section class="panel">
+        <div class="panelhead"><h2>Preview</h2><span class="sub">How it reads as an email</span></div>
+        <div style="font-family: Georgia, serif; max-width: 560px; background:#fff; border:1px solid var(--color-neutral-200); border-radius: var(--radius-md); padding: var(--space-6)">
+          <h2 style="margin:0 0 var(--space-3)">${esc(draft.subject) || "(no subject yet)"}</h2>
+          <div style="white-space:pre-wrap">${esc(draft.body) || "(nothing written yet)"}</div>
+        </div>
+      </section>`;
+  }
 }
+
+// Nav → switch section (admin only has more than one to switch between).
+$side.addEventListener("click", (ev) => {
+  const link = ev.target.closest("a[data-nav]");
+  if (!link) return;
+  ev.preventDefault();
+  const dest = link.dataset.nav;
+  if (dest === "queue") loadQueue();
+  if (dest === "newsletter") loadDraft();
+});
 
 // Typing → mutate state, no re-render (keeps focus).
 $main.addEventListener("input", (ev) => {
   const t = ev.target;
   if (t.dataset.ev !== undefined && t.dataset.f) events[+t.dataset.ev][t.dataset.f] = t.value;
   if (t.dataset.su !== undefined && t.tagName === "SELECT") signups[+t.dataset.su].type = t.value;
+  if (t.id === "nl-subject") draft.subject = t.value;
+  if (t.id === "nl-body") draft.body = t.value;
 });
 
 // Buttons → update state, re-render.
@@ -269,6 +356,23 @@ $main.addEventListener("click", async (ev) => {
   if (act === "to-confirm") screen = "confirm";
   if (act === "to-queue") screen = "queue";
   if (act === "reload") { window.location.reload(); return; }
+  if (act === "save-draft") {
+    draftSaving = true; draftError = ""; render();
+    try {
+      const res = await fetch("/api/newsletter/draft", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ subject: draft.subject, body: draft.body }),
+      });
+      if (!res.ok) throw new Error((await res.json()).error || "Save failed.");
+      draft = await res.json();
+      draftSavedAt = new Date().toLocaleTimeString();
+    } catch (err) {
+      draftError = err instanceof Error ? err.message : String(err);
+    }
+    draftSaving = false; render();
+    return;
+  }
   if (act === "submit") {
     submitting = true; render();
     try {

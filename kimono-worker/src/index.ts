@@ -3,27 +3,31 @@
 //   POST /api/webhooks/tally?secret=…      Tally event submissions → pending queue
 //   POST /api/webhooks/formspree?secret=…  Formspree signups → pending queue
 //   GET  /api/events                       public calendar JSON (CORS + edge cache)
+//   GET  /api/me                           who am I, what's my role
 //   GET  /api/pending                      admin: both pending queues
 //   POST /api/confirm-batch                admin: the one human CONFIRM
 //   GET  /api/steward                      admin: run the daily report on demand
+//   GET  /api/newsletter/draft             admin, newsletter_writer: read the draft
+//   POST /api/newsletter/draft             admin, newsletter_writer: save the draft
 //   scheduled()                            daily steward → email report
 //
 // The admin GUI is served from ./public as static assets on the same origin.
 //
 // AUTH MODEL — read this before deploying:
 // • Webhook routes are locked by ?secret= (WEBHOOK_SECRET), same as before.
-// • /api/events is public (it's the public calendar).
-// • Everything else is locked by Cloudflare Access at the edge: Access
-//   authenticates you BEFORE the request reaches this Worker. The Worker
-//   double-checks that Access headers are present and fails closed if
-//   they're missing — so a misconfigured deploy blocks instead of exposing.
-//   Set REQUIRE_ACCESS="false" only in .dev.vars for local development.
+// • /api/events and /api/signup are public (the public calendar + signup form).
+// • Everything else sits behind Cloudflare Access at the edge: Access proves
+//   WHO is calling (a verified email). The Worker then checks the `members`
+//   table for WHAT that email may do — Access alone is not authorization.
+//   A caller Access lets through but the Worker doesn't recognize gets 403,
+//   not admin access by default. Set REQUIRE_ACCESS="false" only in
+//   .dev.vars for local development.
 
-import { confirmBatch, listEvents, listPending, toISODate } from "./db";
+import { confirmBatch, getMemberRole, getNewsletterDraft, listEvents, listPending, saveNewsletterDraft, toISODate } from "./db";
 import { sendSignupEmail } from "./resend";
 import { runSteward, buildStewardReport } from "./steward";
 import { checkWebhookSecret, handleDirectSignup, handleFormspreeWebhook, handleTallyWebhook } from "./webhooks";
-import type { ConfirmBatchRequest, ConfirmBatchResult, Env } from "./types";
+import type { ConfirmBatchRequest, ConfirmBatchResult, Env, Role } from "./types";
 
 function corsHeaders(req: Request, env: Env): HeadersInit {
   const allowed = (env.ALLOWED_ORIGINS ?? "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -39,20 +43,47 @@ function corsHeaders(req: Request, env: Env): HeadersInit {
   return {};
 }
 
-// Access injects these after it authenticates the user at the edge. If
-// they're absent, either Access isn't set up yet or someone found a path
-// around it — refuse both.
-function requireAccess(req: Request, env: Env): Response | null {
-  if (env.REQUIRE_ACCESS === "false") return null; // local dev only
+type Caller = { email: string; role: Role };
+
+// Access injects these after it authenticates the user at the edge. The
+// Worker then resolves the caller's role itself — Access only vouches for
+// the email, it has no idea what role anyone has. Pass the roles allowed to
+// call this route; anything else, including a real but unrecognized email,
+// is refused.
+async function requireRole(req: Request, env: Env, allowed: Role[]): Promise<Caller | Response> {
+  if (env.REQUIRE_ACCESS === "false") {
+    // Local dev only. No X-Dev-Email: convenience admin, so a casual `curl`
+    // just works. With X-Dev-Email: a REAL members lookup, so "unknown
+    // email gets refused" is actually exercisable in local testing instead
+    // of being silently papered over by a default.
+    const headerEmail = req.headers.get("X-Dev-Email");
+    if (!headerEmail) return { email: "dev-admin@local", role: "admin" };
+    const role = await getMemberRole(env.DB, headerEmail);
+    if (!role || !allowed.includes(role)) {
+      return Response.json({ error: "Your account isn't set up yet. Ask an admin to add you." }, { status: 403 });
+    }
+    return { email: headerEmail, role };
+  }
+
   const jwt = req.headers.get("Cf-Access-Jwt-Assertion");
   if (!jwt) {
     return Response.json(
-      { error: "Not authenticated. This route must sit behind Cloudflare Access — see README, step 7." },
+      { error: "Not authenticated. This route must sit behind Cloudflare Access — see README." },
       { status: 403 }
     );
   }
-  return null;
+
+  const email = req.headers.get("Cf-Access-Authenticated-User-Email") ?? "";
+  const role = await getMemberRole(env.DB, email);
+  if (!role) {
+    return Response.json({ error: "Your account isn't set up yet. Ask an admin to add you." }, { status: 403 });
+  }
+  if (!allowed.includes(role)) {
+    return Response.json({ error: "You don't have access to this." }, { status: 403 });
+  }
+  return { email, role };
 }
+
 
 export default {
   async fetch(req: Request, env: Env): Promise<Response> {
@@ -87,10 +118,17 @@ export default {
       return handleDirectSignup(req, env, cors);
     }
 
-    // --- admin API (Access-locked) ---
+    // --- who am I (any recognized member) ---
+    if (pathname === "/api/me" && req.method === "GET") {
+      const auth = await requireRole(req, env, ["admin", "newsletter_writer"]);
+      if (auth instanceof Response) return auth;
+      return Response.json(auth);
+    }
+
+    // --- admin API (admin only — this is where subscriber emails live) ---
     if (pathname === "/api/pending" && req.method === "GET") {
-      const denied = requireAccess(req, env);
-      if (denied) return denied;
+      const auth = await requireRole(req, env, ["admin"]);
+      if (auth instanceof Response) return auth;
       try {
         const { events, signups } = await listPending(env.DB);
         return Response.json({ events, signups });
@@ -100,8 +138,8 @@ export default {
     }
 
     if (pathname === "/api/confirm-batch" && req.method === "POST") {
-      const denied = requireAccess(req, env);
-      if (denied) return denied;
+      const auth = await requireRole(req, env, ["admin"]);
+      if (auth instanceof Response) return auth;
       const body: ConfirmBatchRequest = await req.json();
       try {
         // Normalize dates before they hit the events table; warn later via
@@ -133,11 +171,27 @@ export default {
     }
 
     if (pathname === "/api/steward" && req.method === "GET") {
-      const denied = requireAccess(req, env);
-      if (denied) return denied;
+      const auth = await requireRole(req, env, ["admin"]);
+      if (auth instanceof Response) return auth;
       // ?email=1 also sends the report, exactly as the cron would.
       if (url.searchParams.get("email") === "1") return Response.json(await runSteward(env));
       return Response.json(await buildStewardReport(env));
+    }
+
+    // --- newsletter draft (admin or newsletter_writer — never touches
+    //     pending_signups, so a writer never sees a subscriber's email) ---
+    if (pathname === "/api/newsletter/draft" && req.method === "GET") {
+      const auth = await requireRole(req, env, ["admin", "newsletter_writer"]);
+      if (auth instanceof Response) return auth;
+      return Response.json(await getNewsletterDraft(env.DB));
+    }
+
+    if (pathname === "/api/newsletter/draft" && req.method === "POST") {
+      const auth = await requireRole(req, env, ["admin", "newsletter_writer"]);
+      if (auth instanceof Response) return auth;
+      const body: { subject?: string; body?: string } = await req.json();
+      await saveNewsletterDraft(env.DB, body.subject ?? "", body.body ?? "", auth.email);
+      return Response.json(await getNewsletterDraft(env.DB));
     }
 
     return Response.json({ error: "not found" }, { status: 404 });

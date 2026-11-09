@@ -3,7 +3,7 @@
 // "atomic commit" of the old design is now a D1 batch — all statements
 // succeed or none do.
 
-import type { ConfirmBatchRequest, EventEntry, PendingEvent, PendingSignup } from "./types";
+import type { ConfirmBatchRequest, EventEntry, NewsletterDraft, PendingEvent, PendingSignup, Role } from "./types";
 
 // "Sep 3, 2026" → "2026-09-03"; ISO passes through; unparseable returns null.
 export function toISODate(dateStr: string): string | null {
@@ -136,3 +136,31 @@ export async function confirmBatch(db: D1Database, req: ConfirmBatchRequest): Pr
 
   if (stmts.length > 0) await db.batch(stmts);
 }
+
+// Access verifies WHO is calling (an email); this looks up WHAT they may
+// do. No row = not a recognized member, even if Access let them past
+// login — the caller must treat that as no access, not as admin.
+export async function getMemberRole(db: D1Database, email: string): Promise<Role | null> {
+  if (!email) return null;
+  const row = await db.prepare("SELECT role FROM members WHERE email = ?").bind(email.trim().toLowerCase()).first<{ role: string }>();
+  return (row?.role as Role) ?? null;
+}
+
+export async function getNewsletterDraft(db: D1Database): Promise<NewsletterDraft> {
+  const row = await db
+    .prepare("SELECT subject, body, updated_at, updated_by FROM newsletter_draft WHERE id = 1")
+    .first<{ subject: string; body: string; updated_at: string; updated_by: string | null }>();
+  if (!row) return { subject: "", body: "", updatedAt: "" };
+  return { subject: row.subject, body: row.body, updatedAt: row.updated_at, updatedBy: row.updated_by ?? undefined };
+}
+
+export async function saveNewsletterDraft(db: D1Database, subject: string, body: string, updatedBy: string): Promise<void> {
+  await db
+    .prepare(
+      `INSERT INTO newsletter_draft (id, subject, body, updated_at, updated_by) VALUES (1, ?, ?, datetime('now'), ?)
+       ON CONFLICT(id) DO UPDATE SET subject = excluded.subject, body = excluded.body, updated_at = excluded.updated_at, updated_by = excluded.updated_by`
+    )
+    .bind(subject, body, updatedBy)
+    .run();
+}
+
