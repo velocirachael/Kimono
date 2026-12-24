@@ -739,6 +739,8 @@
     html { scroll-behavior: auto; }
     * { transition: none !important; }
   }
+  /* Winter snow caps (winter.js): the wrapper hugs its button exactly */
+  .snowcap-wrap { display: inline-flex; vertical-align: top; }
 </style>
 </head>
 <body>
@@ -806,7 +808,7 @@
     <p class="location">Florida, USA</p>
   </div>
 
-  <aside class="construction-card" aria-labelledby="construction-title">
+  <aside class="construction-card" aria-labelledby="construction-title" data-snowcap>
     <p class="construction-kanji" id="construction-title" lang="ja">準備中</p>
     <p class="construction-text" data-i18n="construction-text">Something new is on the way. We're stitching things together.</p>
   </aside>
@@ -839,7 +841,7 @@
       <button id="btn-grid" onclick="setView('grid')" data-i18n="btn-grid">Calendar</button>
     </div>
 
-    <a class="submit-event-btn" href="https://tally.so/r/vGaxPd" target="_blank" rel="noopener" data-i18n="submit-event">Submit an Event</a>
+    <span class="snowcap-wrap" data-snowcap="wrap"><a class="submit-event-btn" href="https://tally.so/r/vGaxPd" target="_blank" rel="noopener" data-i18n="submit-event">Submit an Event</a></span>
   </div>
 
   <div id="list-view"></div>
@@ -876,7 +878,7 @@
     <input type="email" id="email" name="email" placeholder="Your email" data-i18n-placeholder="placeholder-email" required>
     <!-- Honeypot: real visitors never see or fill this in; a bot that fills every field it finds will. -->
     <input type="text" id="website" name="website" tabindex="-1" autocomplete="off" aria-hidden="true" style="position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden">
-    <button type="submit" id="signup-submit" data-i18n="signup-submit">Join the list</button>
+    <span class="snowcap-wrap" data-snowcap="wrap" data-snowcap-theme="dark" data-snowcap-depth="9"><button type="submit" id="signup-submit" data-i18n="signup-submit">Join the list</button></span>
   </form>
   <p class="form-message" id="form-message" role="status" aria-live="polite"></p>
 </section>
@@ -1237,5 +1239,7 @@ To cultivate a vibrant, supportive community where the traditional art of wearin
 
   renderList();
 </script>
+<!-- Winter snow caps on [data-snowcap] elements — runs Dec–Feb only -->
+<script src="winter.js"></script>
 </body>
 </html>
