@@ -1255,6 +1255,15 @@ async function submitAll(){
     }
   }
 
+  // A failed send must never look like success: keep the visitor here with
+  // their answers intact so they can tap send again.
+  if (sent === false){
+    btn.disabled = false;
+    btn.textContent = "Send my answers";
+    showToast("That didn't send - your answers are still here. Please tap send again in a moment.");
+    return;
+  }
+
   showThanks(payload, sent);
 }
 
